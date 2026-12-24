@@ -1,0 +1,11 @@
+services:
+  mbrella-auth:
+    build: .
+    container_name: mbrella-auth
+    restart: unless-stopped
+    ports:
+      - "8099:8080"
+    environment:
+      - API_KEY=${API_KEY:-changeme}
+    security_opt:
+      - seccomp=unconfined
