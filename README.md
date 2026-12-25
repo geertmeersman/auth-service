@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/geertmeersman/mbrella/main/custom_components/mbrella/brand/logo.png" width="128">
+  <img src="https://raw.githubusercontent.com/geertmeersman/auth-service/main/images/logo.png" width="128">
 </p>
 
 <h1 align="center">auth-service</h1>
