@@ -1,21 +1,24 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/geertmeersman/auth-service/main/images/logo.png" width="128">
+  <img src="https://raw.githubusercontent.com/geertmeersman/auth-service/main/images/logo.png" width="128" alt="auth-service logo">
 </p>
 
 <h1 align="center">auth-service</h1>
 
 <p align="center">
-  <a href="https://github.com/geertmeersman"><img src="https://img.shields.io/badge/maintainer-Geert%20Meersman-green?style=for-the-badge&logo=github"></a>
-  <a href="https://www.buymeacoffee.com/geertmeersman"><img src="https://img.shields.io/badge/Buy%20me%20an%20Omer-donate-yellow?style=for-the-badge&logo=buymeacoffee"></a>
+  A lightweight headless Chromium microservice that performs full Auth0 login flows (Authorization Code + PKCE) across configured providers.
 </p>
 
-A lightweight headless Chromium service that performs full Auth0 login flows across configured providers. Currently configured with the `mbrella` provider for the [Mbrella Home Assistant integration](https://github.com/geertmeersman/mbrella).
+<p align="center">
+  <a href="https://github.com/geertmeersman"><img src="https://img.shields.io/badge/maintainer-Geert%20Meersman-green?style=for-the-badge&logo=github" alt="Maintainer Geert Meersman"></a>
+  <a href="https://www.buymeacoffee.com/geertmeersman"><img src="https://img.shields.io/badge/Buy%20me%20an%20Omer-donate-yellow?style=for-the-badge&logo=buymeacoffee" alt="Buy me an Omer"></a>
+</p>
 
+Currently pre-configured with the **`mbrella`** provider for the [Mbrella Home Assistant integration](https://github.com/geertmeersman/mbrella).
 
 ## Tags
 
 | Tag | Description |
-|-----|-------------|
+| :--- | :--- |
 | `latest` | Latest stable release |
 | `v1.2.3` | Specific release version |
 | `main` | Latest commit on main branch (may be unstable) |
@@ -24,16 +27,22 @@ A lightweight headless Chromium service that performs full Auth0 login flows acr
 
 ```yaml
 services:
-  mbrella-auth:
-    image: geertmeersman/mbrella-auth:latest
-    container_name: mbrella-auth
+  auth-service:
+    image: geertmeersman/auth-service:latest
+    container_name: auth-service
     restart: unless-stopped
     ports:
       - "8099:8080"
     environment:
-      - API_KEY=your-secret-api-key
+      - API_KEY=your-strong-random-api-key
     security_opt:
-      - seccomp=unconfined
+      - seccomp=unconfined # Required for headless Chromium sandboxing
+```
+
+### Health check
+
+```bash
+curl http://localhost:8099/health
 ```
 
 ## API
@@ -80,16 +89,19 @@ Currently available provider: `mbrella` (`POST /mbrella/login`).
 ```
 
 **Error responses:**
-- `401 Unauthorized` — missing or invalid `X-API-Key` header
-- `404 Not Found` — unknown `<provider>`
-- `400 Bad Request` — missing `email` or `password` in JSON body
-- `500 Internal Server Error` — login flow failed
+| Status | Description |
+| :--- | :--- |
+| `400 Bad Request` | Missing `email` or `password` in JSON body |
+| `401 Unauthorized` | Missing or invalid `X-API-Key` header |
+| `404 Not Found` | Unknown `<provider>` |
+| `500 Internal Server Error` | Login flow failed |
 
 ## Security
 
-- Keep this service on your **internal network only**
-- Use a strong random `API_KEY`
-- Email/password are never stored
+- **Internal network only:** Do not expose this service publicly.
+- **Strong API key:** Always override the default `API_KEY=changeme` with a strong random secret.
+- **Stateless:** Email and password are only used in-memory and never stored or logged.
+- **`seccomp=unconfined`:** Required by Chromium inside Docker unless you supply a custom seccomp profile.
 
 ## Base image
 
@@ -97,5 +109,5 @@ Currently available provider: `mbrella` (`POST /mbrella/login`).
 
 ## Source & docs
 
-- GitHub: [geertmeersman/auth-service](https://github.com/geertmeersman/auth-service)
-- License: GPL-3.0
+- **GitHub:** [geertmeersman/auth-service](https://github.com/geertmeersman/auth-service)
+- **License:** GPL-3.0
