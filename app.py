@@ -1,6 +1,7 @@
 """Auth service — performs Auth0 login via headless Chromium across configured providers."""
 
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -102,9 +103,7 @@ def login(provider_name: str, email: str, password: str) -> dict:
 
         # Fill in email
         log.info("[%s] Filling email", provider_name)
-        page.wait_for_selector(
-            'input[type="email"], input[name="username"], input[name="email"]', timeout=10000
-        )
+        page.wait_for_selector('input[type="email"], input[name="username"], input[name="email"]', timeout=10000)
         page.fill('input[type="email"], input[name="username"], input[name="email"]', email)
         page.keyboard.press("Enter")
 
@@ -116,10 +115,8 @@ def login(provider_name: str, email: str, password: str) -> dict:
 
         # Wait for redirect to be intercepted or navigation to complete
         log.info("[%s] Waiting for redirect", provider_name)
-        try:
+        with contextlib.suppress(Exception):
             page.wait_for_url(f"{redirect_uri}**", timeout=10000)
-        except Exception:
-            pass
         page.wait_for_timeout(3000)
 
         log.info("[%s] Current URL after login: %s", provider_name, page.url)
