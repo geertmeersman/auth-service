@@ -17,7 +17,7 @@ def test_health(client):
     """Health endpoint returns ok."""
     resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.get_json() == {"status": "ok"}
+    assert resp.get_json() == {"providers":["mbrella"],"status":"ok"}
 
 
 def test_login_missing_api_key(client):
