@@ -1,7 +1,7 @@
 services:
-  mbrella-auth:
+  auth-service:
     build: .
-    container_name: mbrella-auth
+    container_name: auth-service
     restart: unless-stopped
     ports:
       - "8099:8080"
