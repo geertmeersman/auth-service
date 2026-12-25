@@ -11,6 +11,7 @@ import urllib.request
 
 from flask import Flask, jsonify, request
 from playwright.sync_api import sync_playwright
+from playwright_stealth import stealth_sync
 
 API_KEY = os.environ.get("API_KEY", "changeme")
 
@@ -31,11 +32,14 @@ PROVIDERS = {
     },
     "luminus": {
         "domain": "login.luminus.be",
-        "client_id": "IKPSr122AreYvrlNgRVE8o3vuscGETbe",
-        "audience": "https://myluminus-api.luminus.be/",
-        "redirect_uri": "https://www.luminus.be/callback",
+        "client_id": "3OZMvbYWalzl2uvlwpWt807iDq09ErFq",
+        "audience": None,
+        "redirect_uri": "https://www.luminus.be/myluminus",
         "organization": None,
         "scope": "openid offline_access",
+        "login_url": "https://www.luminus.be/myluminus/nl",
+        "flow": "web_session",
+        "email_selector": 'input[name="username"]',
     },
 }
 
@@ -52,6 +56,89 @@ def _pkce() -> tuple[str, str]:
 
 def login(provider: str, email: str, password: str) -> dict:
     """Perform full Auth0 login via headless Chromium for the given provider."""
+    cfg = PROVIDERS[provider]
+    if cfg.get("flow") == "web_session":
+        return login_web_session(provider, email, password)
+    return login_oauth(provider, email, password)
+
+
+def login_web_session(provider: str, email: str, password: str) -> dict:
+    """Login via web ULP form and return session cookies (e.g. Luminus)."""
+    cfg = PROVIDERS[provider]
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            executable_path="/usr/bin/chromium",
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        )
+        page = context.new_page()
+        stealth_sync(page)
+
+        log.info("[%s] Navigating to login page", provider)
+        page.goto(cfg["login_url"], wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2000)
+
+        # Fill email (identifier step)
+        log.info("[%s] Filling email", provider)
+        email_selector = cfg.get("email_selector", 'input[type="email"], input[name="username"], input[name="email"]')
+        page.wait_for_selector(email_selector, timeout=15000)
+        page.fill(email_selector, email)
+        page.keyboard.press("Enter")
+
+        # Wait for password field — captcha may need to complete first
+        log.info("[%s] Waiting for password field (captcha may run)", provider)
+        page.wait_for_selector('input[type="password"]', timeout=30000)
+
+        # Fill password
+        log.info("[%s] Filling password", provider)
+        page.fill('input[type="password"]', password)
+        page.keyboard.press("Enter")
+
+        # Wait for redirect back to the site
+        log.info("[%s] Waiting for post-login redirect", provider)
+        try:
+            page.wait_for_url(f"{cfg['redirect_uri']}**", timeout=20000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+        log.info("[%s] Logged in, current URL: %s", provider, page.url[:80])
+
+        # Capture all cookies from both login.luminus.be and www.luminus.be
+        all_cookies = context.cookies()
+        browser.close()
+
+    # Extract the relevant cookies
+    result = {}
+    for c in all_cookies:
+        result[c["name"]] = c["value"]
+
+    # Key cookies for HA integration
+    session_cookies = {
+        k: v for k, v in result.items()
+        if k in ("auth0", "auth0_compat", "did", "did_compat",
+                 "__session__0", "__session__1",
+                 "Luminus-Session", "MyLuminus-ActiveSession",
+                 "MyLuminus-AccountId", "MyLuminus-Customer")
+    }
+
+    if not session_cookies.get("__session__0") and not session_cookies.get("Luminus-Session"):
+        raise ValueError("Login succeeded but no session cookies found")
+
+    log.info("[%s] Captured %d session cookies", provider, len(session_cookies))
+    return {
+        "cookies": session_cookies,
+        "auth0_cookie": result.get("auth0"),
+        "did_cookie": result.get("did"),
+        "session_cookie": result.get("__session__0"),
+    }
+
+
+def login_oauth(provider: str, email: str, password: str) -> dict:
+    """Perform full Auth0 OAuth login via headless Chromium (PKCE flow)."""
     cfg = PROVIDERS[provider]
     cv, cc = _pkce()
 
@@ -93,6 +180,7 @@ def login(provider: str, email: str, password: str) -> dict:
                 route.continue_()
 
         page = context.new_page()
+        stealth_sync(page)
         page.route(f"{cfg['redirect_uri']}**", handle_request)
 
         log.info("[%s] Navigating to authorize URL", provider)
