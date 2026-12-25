@@ -1,0 +1,15 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+.git
+.github
+tests/
+README.md
+DOCKER_HUB.md
+CONTRIBUTING.md
+CODE_OF_CONDUCT.md
+SECURITY.md
+LICENSE
+.pre-commit-config.yaml
+pyproject.toml
