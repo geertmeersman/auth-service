@@ -5,7 +5,7 @@
 <h1 align="center">auth-service</h1>
 
 <p align="center">
-  A lightweight headless Chromium microservice for automated Auth0 login flows (Authorization Code + PKCE).
+  A lightweight headless Chromium microservice for automated login flows using Playwright.
 </p>
 
 <p align="center">
@@ -23,28 +23,14 @@
 
 ## Why?
 
-Some Auth0 clients (such as Mbrella) enforce the **Authorization Code + PKCE** flow through a real browser and disable password grants. This service bridges that gap by automating the browser login using **Playwright + headless Chromium**, returning fresh tokens and cookies for automatic re-authentication.
+Some services enforce login flows that require a real browser — either through Auth0 PKCE, Cloudflare bot protection, or OTP verification. This service bridges that gap by automating the browser login using **Playwright + headless Chromium**, returning fresh tokens and cookies for automatic re-authentication.
 
-Currently pre-configured with:
-- **`mbrella`** — for the [Mbrella Home Assistant integration](https://github.com/geertmeersman/mbrella)
+## Supported services
 
-## How it works
-
-```mermaid
-sequenceDiagram
-    participant Client as Client (e.g. Home Assistant)
-    participant API as auth-service
-    participant Browser as Playwright / Chromium
-    participant Auth0 as Auth0 Provider
-
-    Client->>API: POST /{provider}/login (email, password)
-    API->>Browser: Launch headless browser
-    Browser->>Auth0: Navigate to Auth0 login URL
-    Browser->>Auth0: Submit credentials
-    Auth0-->>Browser: Redirect with auth code
-    Browser->>API: Exchange code for tokens & cookies
-    API-->>Client: 200 OK (access_token, refresh_token, cookies)
-```
+| Service | HA Integration | Flow |
+| :--- | :--- | :--- |
+| **Mbrella** | [geertmeersman/mbrella](https://github.com/geertmeersman/mbrella) | Auth0 Authorization Code + PKCE |
+| **Decathlon** | [geertmeersman/decathlon](https://github.com/geertmeersman/decathlon) | OAuth 2.0 + OTP email verification |
 
 ## Quick Start
 
@@ -72,49 +58,40 @@ services:
 
 ### Quick Test
 
-Check if the service is healthy:
 ```bash
 curl http://localhost:8099/health
 ```
+
+```json
+{
+  "status": "ok",
+  "providers": ["mbrella"],
+  "endpoints": ["decathlon"]
+}
+```
+
+---
 
 ## API Reference
 
 ### `GET /health`
 
-Returns the service status and a list of configured providers.
+Returns the service status, configured Auth0 providers and custom endpoints.
 
+---
+
+### Mbrella — `POST /mbrella/login`
+
+Performs a full browser-based Auth0 login (Authorization Code + PKCE).
+
+**Headers:** `X-API-Key`, `Content-Type: application/json`
+
+**Request:**
 ```json
-{
-  "status": "ok",
-  "providers": ["mbrella"]
-}
+{ "email": "user@example.com", "password": "yourpassword" }
 ```
 
-### `POST /<provider>/login`
-
-Performs a full browser-based login for the specified provider (e.g., `POST /mbrella/login`).
-
-**Headers:**
-- `X-API-Key: <your-api-key>`
-- `Content-Type: application/json`
-
-**Request Body:**
-```json
-{
-  "email": "user@example.com",
-  "password": "yourpassword"
-}
-```
-
-**Example Request:**
-```bash
-curl -X POST http://localhost:8099/mbrella/login \
-  -H "X-API-Key: your-strong-random-api-key" \
-  -H "Content-Type: application/json" \
-  -d '{"email": "user@example.com", "password": "yourpassword"}'
-```
-
-**Success Response (`200 OK`):**
+**Response (`200 OK`):**
 ```json
 {
   "access_token": "eyJ...",
@@ -123,54 +100,108 @@ curl -X POST http://localhost:8099/mbrella/login \
   "auth0_cookie": "s%3A...",
   "did_cookie": "s%3Av0%3A...",
   "expires_in": 3600,
-  "token_type": "Bearer",
-  "scope": "openid profile email offline_access"
+  "token_type": "Bearer"
 }
 ```
 
-**Error Responses:**
-| Status Code | Description |
+---
+
+### Decathlon — two-step OTP flow
+
+Decathlon requires an OTP code sent to the user's email. The flow is split into two calls.
+
+#### Step 1 — `POST /decathlon/login`
+
+Starts the browser login. Decathlon sends an OTP code to the user's email.
+
+**Headers:** `X-API-Key`, `Content-Type: application/json`
+
+**Request:**
+```json
+{
+  "email": "user@example.com",
+  "password": "yourpassword",
+  "language": "nl"
+}
+```
+
+**Response (`200 OK`):**
+```json
+{
+  "session_id": "4743fb72991a81253e1c85edb157b3ef",
+  "status": "otp_required"
+}
+```
+
+#### Step 2 — `POST /decathlon/otp`
+
+Submits the OTP code received by email to complete the login.
+
+**Headers:** `X-API-Key`, `Content-Type: application/json`
+
+**Request:**
+```json
+{
+  "session_id": "4743fb72991a81253e1c85edb157b3ef",
+  "code": "358992"
+}
+```
+
+**Response (`200 OK`):**
+```json
+{
+  "session_token": "rFEVJE6h0Zhfr0dAn9Ds...",
+  "login_cookies": {
+    "SESSION": "...",
+    "NEXT_STICKY_SESSION": "..."
+  },
+  "web_cookies": {
+    "__Host-wnf.session": "...",
+    "wnf.has-auth-session": "true"
+  },
+  "membership_cookies": {
+    "myaccount_session_id": "...",
+    "csrf_token": "..."
+  }
+}
+```
+
+The `membership_cookies` contain `myaccount_session_id` which is required for the loyalty points API on `accounts.decathlon.com`.
+
+**Error Responses (both endpoints):**
+
+| Status | Description |
 | :--- | :--- |
-| `400 Bad Request` | Missing `email` or `password` in the JSON body |
-| `401 Unauthorized` | Missing or invalid `X-API-Key` header |
-| `404 Not Found` | Unknown `<provider>` |
-| `500 Internal Server Error` | Login flow failed (e.g., invalid credentials, timeout, or Auth0 UI change) |
+| `400` | Missing required fields |
+| `401` | Missing or invalid `X-API-Key` |
+| `404` | Unknown `session_id` (expired or already used) |
+| `500` | Login failed (wrong credentials, timeout, OTP expired) |
 
-## Home Assistant Integration
+---
 
-In the Mbrella Home Assistant integration config flow, configure:
-- **Auth service URL**: `http://<your-server-ip>:8099` *(or `http://auth-service:8080` if on the same Docker network)*
+## Home Assistant integrations
+
+### Mbrella
+
+In the config flow, configure:
+- **Auth service URL**: `http://<your-server-ip>:8099`
 - **Auth service API key**: your configured `API_KEY`
 
-The integration automatically calls `POST {url}/mbrella/login` whenever both the refresh token and Auth0 cookies have expired.
+### Decathlon
 
-## Adding a Provider
+In the config flow, configure:
+- **Auth service URL**: `http://<your-server-ip>:8099`
+- **Auth service API key**: your configured `API_KEY`
+- **Email + password**: your Decathlon account credentials
+- **OTP code**: enter the code received by email when prompted
 
-Providers are defined in the `PROVIDERS` dictionary inside `app.py`. To add another Auth0 service, append a new entry:
-
-```python
-PROVIDERS = {
-    "mbrella": {
-        "auth0_domain": "login.mbrella.io",
-        "client_id": "DDx8VggL0bAGOaIgvzuka2p17lnSu3Ai",
-        "audience": "https://api.mbrella.io",
-        "organization": "org_PsOtxZUWxdppNypC",
-        "redirect_uri": "https://app.mbrella.io/login",
-        "scope": "openid profile email offline_access",
-        "state": "mbrella_ha",
-        "origin": "https://app.mbrella.io",
-    },
-    # "another_service": { ... },
-}
-```
-
-Once rebuilt/restarted, the new provider is automatically exposed at `POST /<provider>/login` and included in `GET /health`.
+---
 
 ## Security Notes
 
 - **Internal network only:** Do **not** expose this service directly to the internet.
-- **Strong API key:** Always override the default `API_KEY=changeme` with a long, random string (e.g., generated via `openssl rand -hex 32`).
-- **Stateless credentials:** Email addresses and passwords are only held in memory during the login flow and are never persisted to disk or logged.
+- **Strong API key:** Always override the default `API_KEY=changeme` with a long, random string (e.g., `openssl rand -hex 32`).
+- **Stateless credentials:** Credentials are only held in memory during the login flow and are never persisted to disk or logged.
 - **`seccomp=unconfined`:** Required by Chromium inside Docker unless you supply a custom seccomp profile.
 
 ## Build Locally

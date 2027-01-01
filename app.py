@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import threading
 import urllib.parse
 import urllib.request
 
@@ -29,11 +30,14 @@ PROVIDERS = {
     # Add future providers here:
     # "another_service": { ... },
 }
-
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 app = Flask(__name__)
+
+# Pending Decathlon sessions waiting for OTP: session_id -> {page, context, browser, playwright}
+_pending_sessions: dict = {}
+_pending_lock = threading.Lock()
 
 
 def _b64url(data: bytes) -> str:
@@ -44,6 +48,126 @@ def _pkce() -> tuple[str, str]:
     cv = _b64url(os.urandom(96))
     cc = _b64url(hashlib.sha256(cv.encode()).digest())
     return cv, cc
+
+
+def decathlon_start_login(email: str, password: str, language: str = "nl") -> str:
+    """Start Decathlon login, fill email+password, return session_id to await OTP."""
+    signin_url = (
+        f"https://www.decathlon.be/api/auth/signin/dkt-login"
+        f"?locale={language}-BE&callbackUrl=%2F{language}%2Faccount%2Fdashboard"
+    )
+    session_id = os.urandom(16).hex()
+
+    pw = sync_playwright().start()
+    browser = pw.chromium.launch(
+        headless=True,
+        executable_path="/usr/bin/chromium",
+        args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+    )
+    context = browser.new_context(
+        user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        locale=f"{language}-BE",
+    )
+    page = context.new_page()
+
+    log.info("[decathlon:%s] Navigating to signin", session_id[:8])
+    page.goto(signin_url, wait_until="networkidle")
+
+    log.info("[decathlon:%s] Filling email", session_id[:8])
+    page.wait_for_selector('input[type="email"], input[name="email"]', timeout=15000)
+    page.fill('input[type="email"], input[name="email"]', email)
+    with contextlib.suppress(Exception):
+        page.click('button[type="submit"]', timeout=3000)
+    page.keyboard.press("Enter")
+
+    log.info("[decathlon:%s] Filling password", session_id[:8])
+    page.wait_for_selector('input[type="password"]', timeout=10000)
+    page.fill('input[type="password"]', password)
+    with contextlib.suppress(Exception):
+        page.click('button[type="submit"]', timeout=3000)
+    page.keyboard.press("Enter")
+
+    # Wait for OTP input or dashboard
+    log.info("[decathlon:%s] Waiting for OTP screen or dashboard", session_id[:8])
+    page.wait_for_timeout(4000)
+    page.screenshot(path=f"/tmp/decathlon_{session_id[:8]}_after_password.png")
+    # Dump page HTML for debugging OTP selector
+    with open(f"/tmp/decathlon_{session_id[:8]}_otp.html", "w") as f:
+        f.write(page.content())
+    log.info("[decathlon:%s] URL after password: %s", session_id[:8], page.url)
+
+    with _pending_lock:
+        _pending_sessions[session_id] = {
+            "page": page,
+            "context": context,
+            "browser": browser,
+            "playwright": pw,
+        }
+
+    return session_id
+
+
+def decathlon_submit_otp(session_id: str, otp_code: str) -> dict:
+    """Submit OTP code for a pending Decathlon session, return cookies."""
+    with _pending_lock:
+        session = _pending_sessions.pop(session_id, None)
+    if not session:
+        raise KeyError(f"No pending session: {session_id}")
+
+    page = session["page"]
+    context = session["context"]
+    browser = session["browser"]
+    pw = session["playwright"]
+
+    try:
+        log.info("[decathlon:%s] Filling OTP code", session_id[:8])
+        # Wait for OTP inputs to become enabled (server sends code after ~8s)
+        page.wait_for_selector("input.otp-input:not([disabled])", timeout=30000)
+        # Type each digit into successive inputs
+        for i, digit in enumerate(otp_code.strip()):
+            page.fill(f"#input-{i}", digit)
+        with contextlib.suppress(Exception):
+            page.click('button[type="submit"]', timeout=3000)
+        page.keyboard.press("Enter")
+
+        log.info("[decathlon:%s] Waiting for dashboard", session_id[:8])
+        with contextlib.suppress(Exception):
+            page.wait_for_url("**/account/dashboard**", timeout=20000)
+        page.wait_for_timeout(2000)
+        page.screenshot(path=f"/tmp/decathlon_{session_id[:8]}_after_otp.png")
+        log.info("[decathlon:%s] URL after OTP: %s", session_id[:8], page.url)
+
+        # Also visit membership.decathlon.com to get myaccount_session_id
+        log.info("[decathlon:%s] Visiting membership portal for loyalty cookies", session_id[:8])
+        try:
+            page.goto("https://membership.decathlon.com/nl-BE/home", wait_until="networkidle", timeout=15000)
+            page.wait_for_timeout(2000)
+        except Exception as e:
+            log.warning("[decathlon:%s] Membership visit failed (non-critical): %s", session_id[:8], e)
+
+        all_cookies = context.cookies()
+    finally:
+        browser.close()
+        pw.stop()
+
+    login_cookies = {c["name"]: c["value"] for c in all_cookies if "decathlon.net" in c["domain"]}
+    web_cookies = {c["name"]: c["value"] for c in all_cookies if "decathlon.be" in c["domain"]}
+    membership_cookies = {
+        c["name"]: c["value"]
+        for c in all_cookies
+        if "decathlon.com" in c["domain"] and "decathlon.be" not in c["domain"] and "decathlon.net" not in c["domain"]
+    }
+
+    session_token = login_cookies.get("session_token")
+    if not session_token:
+        raise ValueError("OTP login failed: session_token not found")
+
+    return {
+        "session_token": session_token,
+        "login_cookies": login_cookies,
+        "web_cookies": web_cookies,
+        "membership_cookies": membership_cookies,
+    }
 
 
 def login(provider_name: str, email: str, password: str) -> dict:
@@ -168,10 +292,46 @@ def login(provider_name: str, email: str, password: str) -> dict:
     }
 
 
+@app.route("/decathlon/login", methods=["POST"])
+def do_decathlon_login():
+    """POST /decathlon/login — body: {email, password, language}. Returns session_id for OTP."""
+    if request.headers.get("X-API-Key") != API_KEY:
+        return jsonify({"error": "unauthorized"}), 401
+    body = request.get_json(silent=True)
+    if not body or not body.get("email") or not body.get("password"):
+        return jsonify({"error": "email and password required"}), 400
+    try:
+        session_id = decathlon_start_login(body["email"], body["password"], body.get("language", "nl"))
+        log.info("[decathlon] Session started: %s", session_id[:8])
+        return jsonify({"session_id": session_id, "status": "otp_required"})
+    except Exception as e:
+        log.error("[decathlon] Login start failed: %s", e)
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/decathlon/otp", methods=["POST"])
+def do_decathlon_otp():
+    """POST /decathlon/otp — body: {session_id, code}. Returns session cookies."""
+    if request.headers.get("X-API-Key") != API_KEY:
+        return jsonify({"error": "unauthorized"}), 401
+    body = request.get_json(silent=True)
+    if not body or not body.get("session_id") or not body.get("code"):
+        return jsonify({"error": "session_id and code required"}), 400
+    try:
+        result = decathlon_submit_otp(body["session_id"], body["code"])
+        log.info("[decathlon] OTP login successful")
+        return jsonify(result)
+    except KeyError as e:
+        return jsonify({"error": str(e)}), 404
+    except Exception as e:
+        log.error("[decathlon] OTP failed: %s", e)
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/health")
 def health():
     """Health check endpoint."""
-    return jsonify({"status": "ok", "providers": sorted(PROVIDERS.keys())})
+    return jsonify({"status": "ok", "providers": sorted(PROVIDERS.keys()), "endpoints": ["decathlon"]})
 
 
 @app.route("/<provider>/login", methods=["POST"])
